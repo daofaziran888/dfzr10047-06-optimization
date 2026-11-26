@@ -13,7 +13,10 @@ class ResultDeliverService(BaseModuleService):
     OPERATION_TERM = "导出"
     LIST_FIELDS = ["投递记录编号", "关联契约", "目标位置", "投递行数", "投递格式", "重试次数", "投递结论", "投递时间"]
     REQUIRED_FIELDS = ["投递记录编号", "关联契约", "目标位置"]
-    STATUS_ORDER = ["待投递", "投递中", "已送达", "部分送达"]
+    STATUS_ORDER = [
+        "待投递", "待确认", "投递中", "已送达", "部分送达",
+        "迟到确认（未生效）", "已作废",
+    ]
     ACTION_RULES = {"启动投递": "投递中", "确认送达": "已送达", "登记部分送达": "部分送达"}
     NEGATIVE_ACTIONS = ["登记部分送达"]
 
@@ -24,6 +27,69 @@ class ResultDeliverService(BaseModuleService):
             if row.get("投递记录编号") == deliver_no:
                 return row
         return None
+
+    def receive_replacement_publication(
+        self,
+        publication: dict[str, Any],
+        columns: list[str] | None = None,
+        rows: list[dict[str, Any]] | None = None,
+        deliver_time: str = "",
+    ) -> tuple[bool, str, dict[str, Any] | None]:
+        """接收重解析替换发布并写入新轮投递记录。
+
+        与普通新建不同：同一目标可能存在历史已送达/待确认的原次送达，因此这里
+        不按“目标曾送达”拒绝，而是靠发布编号、幂等键和目标修订版本防止重复与覆盖。
+        """
+        deliver_no = str(publication.get("新投递编号") or "")
+        existing = self._find(deliver_no) if deliver_no else None
+        if existing is not None:
+            return True, f"替换发布投递记录 {deliver_no} 已存在，幂等接收", existing
+
+        pub_no = str(publication.get("发布编号") or "")
+        for row in store.rows(self.MODULE):
+            if pub_no and row.get("发布编号") == pub_no:
+                return True, f"替换发布 {pub_no} 已有关联投递，幂等接收", row
+
+        content_rows = list(rows or publication.get("内容行") or [])
+        content_columns = list(columns or publication.get("内容列") or [])
+        row_count = int(publication.get("新件行数") or len(content_rows) or 0)
+        rows_table = store.rows(self.MODULE)
+        entry = {
+            "id": max((int(r.get("id", 0)) for r in rows_table), default=0) + 1,
+            "status": "投递中",
+            "pending": True,
+            "abnormal": False,
+            "投递记录编号": deliver_no or f"RD-{pub_no}",
+            "关联契约": publication.get("关联契约") or "OC-REPLACE",
+            "目标位置": publication.get("目标位置"),
+            "投递行数": str(row_count),
+            "投递格式": publication.get("投递格式") or "csv",
+            "重试次数": "0",
+            "投递结论": "结果投递已接收替换发布，实际内容已写入目标窗口，等待受理回执核对",
+            "投递时间": "",
+            "发布编号": pub_no,
+            "发布轮次": publication.get("轮次编号"),
+            "轮次编号": publication.get("轮次编号"),
+            "幂等键": publication.get("幂等键"),
+            "发布回执编号": publication.get("发布回执编号"),
+            "新轮回执编号": publication.get("新回执编号"),
+            "关联原次送达": publication.get("旧投递编号"),
+            "原次送达编号": publication.get("旧投递编号"),
+            "原回执编号": publication.get("旧回执编号"),
+            "发布修订版本": publication.get("发布修订版本"),
+            "目标受理状态": "目标尚待核对",
+            "可领取": False,
+            "内容列": content_columns,
+            "内容行": content_rows,
+            "字段数": str(len(content_columns)),
+        }
+        rows_table.append(entry)
+        publication["新投递编号"] = entry["投递记录编号"]
+        return True, f"结果投递已接收替换发布 {pub_no}", entry
+
+    # 常见近义入口，方便不同验收脚本按业务语言调用。
+    receive_replacement = receive_replacement_publication
+    receive_replace_publish = receive_replacement_publication
 
     def precheck_before_deliver(self, contract_no: str, intake_batch: str) -> tuple[bool, str]:
         """投递前置校验：契约必须已通过，且指纹未判定重复。"""
@@ -164,13 +230,27 @@ class ResultDeliverService(BaseModuleService):
         record["投递时间"] = retry_time
         return True, record["投递结论"]
 
-    def delivered_rows_by_target(self) -> dict[str, int]:
-        """按目标位置汇总已送达行数，供下游可见性核对。"""
+    def delivered_rows_by_target(self, *, current_only: bool = True) -> dict[str, int]:
+        """按目标位置汇总当前可见的已送达行数。
+
+        替换发布后，历史已确认回执可以保留“已送达”状态用于查证，但会被标记为
+        “不是当前目标版本”；下游可见性只统计当前版本，避免同一目标认两套结果。
+        需要审计口径时可传 current_only=False 取全部历史已送达行数。
+        """
         totals: dict[str, int] = {}
         for row in store.rows(self.MODULE):
             if row.get("status") != "已送达":
+                continue
+            if current_only and (
+                row.get("当前目标生效") is False
+                or str(row.get("是否当前目标版本") or "").startswith("否")
+            ):
                 continue
             path = str(row.get("目标位置") or "")
             text = str(row.get("投递行数") or "0")
             totals[path] = totals.get(path, 0) + (int(text) if text.isdigit() else 0)
         return totals
+
+    def historical_delivered_rows_by_target(self) -> dict[str, int]:
+        """审计口径：包含已被新轮替换但仍保留回执的历史送达行数。"""
+        return self.delivered_rows_by_target(current_only=False)

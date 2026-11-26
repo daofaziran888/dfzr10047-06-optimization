@@ -1,9 +1,11 @@
 """重解析任务领域服务：按位点择定覆盖策略并编排历史批次重解析流程，产出重解析单数据集。"""
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any
 
 from app.services.base import BaseModuleService
+from app.services.replacement_publish import replacement_publish_service
 from app.store import store
 
 
@@ -26,6 +28,118 @@ class ReparseTaskService(BaseModuleService):
             if row.get("重解析编号") == task_no:
                 return row
         return None
+
+    # ------------------------------------------------------------------
+    # 替换发布一致性门面：页面和通用动作都从这里进入同一协调器。
+    # ------------------------------------------------------------------
+    def replacement_console(self, **kwargs: Any) -> dict[str, Any]:
+        return replacement_publish_service.console(**kwargs)
+
+    def ensure_replace_demo(self) -> dict[str, Any]:
+        return replacement_publish_service.ensure_demo_scenario()
+
+    def publish_replacement(self, round_ref: str | int, **kwargs: Any):
+        return replacement_publish_service.submit_replacement(round_ref, **kwargs)
+
+    submit_replace = publish_replacement
+    create_replace_publication = publish_replacement
+
+    def confirm_replacement(self, publication_ref: str | int, **kwargs: Any):
+        return replacement_publish_service.confirm_publication(publication_ref, **kwargs)
+
+    confirm_replace = confirm_replacement
+
+    def register_old_receipt(self, receipt_ref: str | None = None, **kwargs: Any):
+        return replacement_publish_service.register_old_receipt(receipt_ref, **kwargs)
+
+    register_late_receipt = register_old_receipt
+    backfill_old_receipt = register_old_receipt
+
+    def reconcile_replacement(self, publication_ref: str | int, **kwargs: Any):
+        return replacement_publish_service.reconcile_publication(publication_ref, **kwargs)
+
+    def resume_replacement(self, publication_ref: str | int, **kwargs: Any):
+        return replacement_publish_service.resume_publication(publication_ref, **kwargs)
+
+    recover_publication = resume_replacement
+
+    def recover_round(self, round_ref: str | int, **kwargs: Any) -> dict[str, Any]:
+        return replacement_publish_service.recover_round(round_ref, **kwargs)
+
+    def publish_receipt(self, receipt_ref: str) -> dict[str, Any] | None:
+        return replacement_publish_service.get_receipt(receipt_ref)
+
+    get_publish_receipt = publish_receipt
+
+    def next_claimable_result(self, **kwargs: Any) -> dict[str, Any] | None:
+        return replacement_publish_service.peek_next_claimable_result(**kwargs)
+
+    get_next_claimable_result = next_claimable_result
+
+    def claim_next_result(self, **kwargs: Any):
+        return replacement_publish_service.claim_next_result(**kwargs)
+
+    def run_action(
+        self,
+        entry_id: int,
+        action: str,
+        payload: Any | None = None,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """把通用资源动作接入真实领域流转，避免前端只改状态字段。"""
+        entry = store.find(self.MODULE, entry_id)
+        if entry is None:
+            return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
+        task_no = str(entry.get("重解析编号") or "")
+        values = dict(getattr(payload, "values", None) or {}) if payload is not None else {}
+        remark = getattr(payload, "remark", None) if payload is not None else None
+
+        if action == "启动重解析":
+            ok, message = self.start_task(task_no)
+            return (entry if ok else None), message
+        if action == "中止任务":
+            reason = str(values.get("reason") or values.get("中止原因") or remark or "值班员中止")
+            ok, message = self.abort_task(task_no, reason)
+            return (entry if ok else None), message
+        if action in {"确认替换", "确认完成"}:
+            # “确认替换”走发布/目标回执状态机；“确认完成”保留旧的一次性完成兼容入口。
+            pub_ref = values.get("publication_no") or entry.get("当前发布编号")
+            if action == "确认替换" and not pub_ref:
+                ok, message, publication = replacement_publish_service.submit_replacement(
+                    task_no,
+                    publication_no=values.get("publication_no"),
+                    idempotency_key=getattr(payload, "idempotency_key", None),
+                    candidate_no=values.get("candidate_no"),
+                    old_deliver_no=values.get("old_deliver_no"),
+                )
+                if not ok:
+                    return None, message
+                return entry, message
+            if pub_ref:
+                interrupt = bool(values.get("interrupt") or getattr(payload, "interrupt", False))
+                ok, message, pub = replacement_publish_service.confirm_publication(
+                    str(pub_ref), interrupt=interrupt
+                )
+                # 通用动作路由以“entry 是否为 None”判定 ok；失败时不能回传对象，
+                # 否则中断会被误报为成功。完整发布状态由 console/receipt 接口回查。
+                return (entry if ok else None), message
+            count = self._to_int(values.get("受影响投递数") or entry.get("受影响投递数"), 1)
+            conclusion = str(
+                values.get("重解析结论")
+                or values.get("conclusion")
+                or remark
+                or "重解析完成"
+            )
+            ok, message, done = self.complete_task(task_no, count, conclusion)
+            return (done if ok else None), message
+
+        return super().run_action(entry_id, action)
+
+    @staticmethod
+    def _to_int(value: Any, default: int = 0) -> int:
+        try:
+            return int(str(value))
+        except (TypeError, ValueError):
+            return default
 
     def plan_position_range(self, task_no: str, reason: str,
                             coverage_strategy: str, affected_batches: list[str],
@@ -166,6 +280,8 @@ class ReparseTaskService(BaseModuleService):
                     record["归档标记"] = f"由 {task_no} 重解析产生新版本，旧投递保留可查"
                     record["新版本任务"] = task_no
                 elif strategy == self.REPLACE_OLD:
+                    # 状态可裁决为作废，但历史回执的原始字段/结论必须留证。
+                    record.setdefault("原始投递快照", deepcopy(record))
                     record["status"] = "已作废"
                     record["pending"] = False
                     record["abnormal"] = True

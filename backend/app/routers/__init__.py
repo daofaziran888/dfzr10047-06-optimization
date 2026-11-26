@@ -1,4 +1,7 @@
-"""业务路由汇总：所有模块共用一套资源路由，由领域服务完成分派。"""
+"""业务路由汇总：通用资源路由模块。
+
+替换发布控制台需要以多个业务前缀挂载，因此在 main 中显式 include。
+"""
 from __future__ import annotations
 
 from app.routers import resource

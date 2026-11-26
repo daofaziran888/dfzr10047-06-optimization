@@ -3,6 +3,24 @@ from __future__ import annotations
 
 from typing import Any
 
+
+def _publish_demo_rows(prefix: str, count: int) -> list[dict[str, Any]]:
+    """生成替换发布演练的可回查内容行。"""
+    return [
+        {
+            "row_no": i + 1,
+            "rec_id": f"{prefix}-{i + 1:03d}",
+            "data_value": f"{prefix.lower()}-value-{i + 1}",
+            "payload_bytes": 1024 * (i + 1),
+            "parse_round": "RT-PUB-56" if prefix == "NEW" else "RT-PUB-56-OLD",
+        }
+        for i in range(count)
+    ]
+
+
+PUBLISH_DEMO_COLUMNS = ["row_no", "rec_id", "data_value", "payload_bytes", "parse_round"]
+
+
 SEED_ROWS: dict[str, list[dict[str, Any]]] = {
     "file_intake": [
         {
@@ -803,6 +821,25 @@ SEED_ROWS: dict[str, list[dict[str, Any]]] = {
             "投递结论": "",
             "投递时间": "",
         },
+        {
+            "id": 5, "status": "待确认", "pending": True, "abnormal": False,
+            "投递记录编号": "RD-PUB-56-OLD",
+            "关联契约": "OC-PUB-56",
+            "目标位置": "/data/cooked/reparse-pub/RT-PUB-56/replacement-window.csv",
+            "投递行数": "5",
+            "投递格式": "csv",
+            "重试次数": "0",
+            "投递结论": "旧件 5 行已在目标写入窗口，回执尚未确认",
+            "投递时间": "",
+            "回执编号": "RCP-PUB-56-OLD",
+            "回执状态": "旧件未确认",
+            "轮次编号": "RT-PUB-56",
+            "发布修订版本": 1,
+            "是否当前目标版本": "待围栏核对",
+            "内容列": PUBLISH_DEMO_COLUMNS,
+            "内容行": _publish_demo_rows("OLD", 5),
+            "字段数": str(len(PUBLISH_DEMO_COLUMNS)),
+        },
     ],
     "parse_watermark": [
         {
@@ -894,6 +931,23 @@ SEED_ROWS: dict[str, list[dict[str, Any]]] = {
             "截止位点": "FI-20260901003",
             "受影响投递数": "1",
             "重解析结论": "源批次不可解析，中止执行",
+        },
+        {
+            "id": 5, "status": "执行中", "pending": True, "abnormal": False,
+            "重解析编号": "RT-PUB-56",
+            "关联批次": "FI-PUB-56",
+            "重解析原因": "发布一致性演练：旧件 5 行尚未确认，替换件 6 行等待发布",
+            "覆盖策略": "被新记录替代",
+            "起始位点": "2026-11-26T09:00:00",
+            "截止位点": "2026-11-26T10:00:00",
+            "受影响投递数": "1",
+            "受影响批次": "FI-PUB-56",
+            "目标位置": "/data/cooked/reparse-pub/RT-PUB-56/replacement-window.csv",
+            "旧投递编号": "RD-PUB-56-OLD",
+            "新候选编号": "RC-PUB-56-NEW",
+            "轮次编号": "RT-PUB-56",
+            "替换确认状态": "旧件未确认",
+            "重解析结论": "",
         },
     ],
     "dup_fingerprint": [

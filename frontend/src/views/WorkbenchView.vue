@@ -15,6 +15,9 @@
       </div>
     </header>
 
+    <ReparsePublishPanel v-if="meta.key === 'reparse_task'" />
+    <ResultDeliverPanel v-else-if="meta.key === 'result_deliver'" />
+
     <div class="stat-row">
       <article v-for="item in stats" :key="item.label" class="stat-card">
         <span class="stat-label">{{ item.label }}</span>
@@ -51,15 +54,23 @@
           <td>{{ row.status }}</td>
           <td class="row-actions">
             <button
-              v-for="action in meta.actions"
+              v-for="action in actionsForRow(row)"
               :key="action"
               class="link"
               type="button"
               :data-testid="`action-${row.id}-${action}`"
               @click="runAction(action, row)"
             >
-              {{ action }}
+              {{ action === '确认替换' ? '选择候选并确认替换' : action }}
             </button>
+            <RouterLink
+              v-if="receiptRef(row)"
+              class="link receipt-link"
+              :data-testid="`receipt-${row.id}`"
+              :to="`/receipt/${encodeURIComponent(receiptRef(row))}`"
+            >
+              打开发布回执
+            </RouterLink>
           </td>
         </tr>
         <tr v-if="!rows.length">
@@ -95,6 +106,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { RouterLink, useRouter } from 'vue-router'
 
 import {
   createEntry,
@@ -104,8 +116,11 @@ import {
   runAction as applyAction,
 } from '@/api/backend-service'
 import type { EntryRow } from '@/data/types'
+import ReparsePublishPanel from '@/components/ReparsePublishPanel.vue'
+import ResultDeliverPanel from '@/components/ResultDeliverPanel.vue'
 
 const props = defineProps<{ moduleKey: string }>()
+const router = useRouter()
 const meta = moduleMeta(props.moduleKey)
 const rows = ref<EntryRow[]>([])
 const total = ref(0)
@@ -133,6 +148,18 @@ const statusSummary = computed(() =>
 function resetFilters() {
   filters.value = {}
   void reload()
+}
+
+function receiptRef(row: EntryRow): string {
+  return String(row['发布回执编号'] || row['回执编号'] || '')
+}
+
+function actionsForRow(row: EntryRow): string[] {
+  if (meta.key !== 'reparse_task') return meta.actions
+  return meta.actions.filter((action) => {
+    if (action !== '确认替换') return true
+    return row['覆盖策略'] === '被新记录替代' || Boolean(row['当前发布编号'])
+  })
 }
 
 async function exportRows() {
@@ -170,6 +197,18 @@ async function runAction(action: string, row: EntryRow) {
   try {
     const result = await applyAction(meta.key, Number(row.id), action)
     if (!result.ok) throw new Error(result.message)
+    if (meta.key === 'reparse_task' && action === '确认替换') {
+      const roundNo = String(result.entry?.['重解析编号'] || row['重解析编号'] || '')
+      const publicationNo = String(result.entry?.['当前发布编号'] || '')
+      await router.replace({
+        path: `/${meta.key}`,
+        query: {
+          ...router.currentRoute.value.query,
+          round: roundNo,
+          ...(publicationNo ? { publication: publicationNo } : {}),
+        },
+      })
+    }
     await reload()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
